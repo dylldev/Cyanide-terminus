@@ -25,6 +25,7 @@
 #import "kexploit/offsets.h"
 #import "kexploit/terminus_backend.h"
 #import "kexploit/terminus_sbx.h"
+#import "utils/sandbox.h"
 #import "kexploit/terminus_duo_selftest.h"
 #import "kexploit/terminus_a13_legacy.h"
 #import "kexploit/krw.h"
@@ -14886,6 +14887,20 @@ static BOOL pm_local_root_remove_app_xattr(NSString *path, const char *name, NSS
     const char *cp = path.fileSystemRepresentation;
     if (removexattr(cp, name, XATTR_NOFOLLOW) == 0 || errno == ENOATTR) return YES;
     int origErr = errno;
+    // iOS 27: the broad /private/var token does not cover another app's bundle
+    // under Bundle/Application, so request a token for this exact bundle path.
+    if (origErr == EPERM) {
+        NSString *grantErr = nil;
+        bool granted = terminus_sbx_grant_path(cp, &grantErr);
+        if (granted && (removexattr(cp, name, XATTR_NOFOLLOW) == 0 || errno == ENOATTR)) return YES;
+        origErr = errno;
+        if (!granted) {
+            log_user("[LARA] per-path sandbox grant failed for %s: %s\n",
+                     cp, (grantErr ?: @"unknown").UTF8String);
+        } else {
+            log_user("[LARA] per-path sandbox grant issued but removexattr still failed errno=%d\n", origErr);
+        }
+    }
 
     struct stat st;
     if (lstat(cp, &st) != 0 || !S_ISDIR(st.st_mode)) {
