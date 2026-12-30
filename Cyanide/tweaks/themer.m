@@ -972,17 +972,35 @@ static bool themer_pin_dynamic_overlay(uint64_t iconView, uint64_t image,
         bounds.w = width;
         bounds.h = width;
     }
-    if (viewLevel &&
-        r_responds_main(iiv, "frame")) {
-        struct { double x, y, w, h; } frame = {0.0, 0.0, 0.0, 0.0};
-        if (r_msg2_main_struct_ret(iiv, "frame",
-            &frame, sizeof(frame),
-            NULL, 0, NULL, 0, NULL, 0, NULL, 0) &&
-            frame.w > 1.0 && frame.h > 1.0) {
-            bounds.x = frame.x;
-            bounds.y = frame.y;
-            bounds.w = frame.w;
-            bounds.h = frame.h;
+    if (viewLevel) {
+        // The overlay is parented on iconView, but iiv.frame is expressed in
+        // iiv.superview's coordinates. Clock/Calendar use nested live view
+        // hierarchies where that superview is not at iconView's origin, so
+        // copying the raw frame puts the overlay visibly down-right (#244).
+        struct { double x, y, w, h; } converted = {0.0, 0.0, 0.0, 0.0};
+        uint64_t target = iconView;
+        if (r_responds_main(iiv, "convertRect:toView:") &&
+            r_msg2_main_struct_ret(iiv, "convertRect:toView:",
+                &converted, sizeof(converted),
+                &bounds, sizeof(bounds),
+                &target, sizeof(target),
+                NULL, 0, NULL, 0) &&
+            converted.w > 1.0 && converted.h > 1.0) {
+            bounds.x = converted.x;
+            bounds.y = converted.y;
+            bounds.w = converted.w;
+            bounds.h = converted.h;
+        } else if (r_responds_main(iiv, "frame")) {
+            struct { double x, y, w, h; } frame = {0.0, 0.0, 0.0, 0.0};
+            if (r_msg2_main_struct_ret(iiv, "frame",
+                &frame, sizeof(frame),
+                NULL, 0, NULL, 0, NULL, 0, NULL, 0) &&
+                frame.w > 1.0 && frame.h > 1.0) {
+                bounds.x = frame.x;
+                bounds.y = frame.y;
+                bounds.w = frame.w;
+                bounds.h = frame.h;
+            }
         }
     }
 
