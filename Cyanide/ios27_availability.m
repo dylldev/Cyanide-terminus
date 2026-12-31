@@ -84,7 +84,6 @@ NSString *ios27_unavailable_key(NSString *enabledKey)
                 kSettingsRepoTweaksEnabled,
             ]) map[key] = kLive;
         }
-        map[kSettingsSBToolsWithTweaks] = kAdapt;
         blocked = [map copy];
     });
     // These connect to a process of their own (thermalmonitord, CarPlay).
@@ -139,9 +138,8 @@ NSString *ios27_unavailable_tool(NSString *tool)
             // Call Recording Sound, MobileGestalt, Daemon Manager, System
             // Cleanup and 3-App Limit use Terminus root tokens / APFS inode
             // writes.
-            // App Decrypt uses Terminus kernel reads and a SpringBoard session;
-            // it stays blocked only on devices that can't open that session.
-            lara(LaraToolSpringBoard): kAdapt,
+            // SpringBoard Tools is adapted to iOS 27 (sb_materials.m handles
+            // its UIKit glass dock).
         };
     });
     // Hide Home Bar and App Decrypt need a SpringBoard session. Font Overwrite

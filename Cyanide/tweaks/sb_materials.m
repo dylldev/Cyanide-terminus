@@ -284,6 +284,363 @@ static uint64_t sbmat_dock_material_view(void)
     return r_is_objc_ptr(bg) && r_msg2_main(bg, "isKindOfClass:", r_class("MTMaterialView"), 0, 0, 0) ? bg : 0;
 }
 
+
+static const uint64_t kSBMatDockTintTag = 0x53424D54ULL;
+static const uint64_t kSBMatDockHostTag = 0x53424D48ULL;
+
+static uint64_t sbmat_dock_view(void)
+{
+    uint64_t rootView = sbmat_root_folder_view();
+    return r_is_objc_ptr(rootView) && r_responds_main(rootView, "dockView")
+        ? r_msg2_main(rootView, "dockView", 0, 0, 0, 0) : 0;
+}
+
+static uint64_t sbmat_find_tint_in(uint64_t host, uint64_t wantedTag)
+{
+    if (!r_is_objc_ptr(host)) return 0;
+    uint64_t views[32] = {0};
+    uint64_t arr = r_msg2_main_retained(host, "subviews");
+    if (!r_is_objc_ptr(arr)) return 0;
+    int n = r_array_items_of_class(arr, 0, views, 32);
+    r_release(arr);
+    for (int i = 0; i < n; i++) {
+        if ((uint64_t)r_msg2_main(views[i], "tag", 0, 0, 0, 0) == wantedTag)
+            return views[i];
+    }
+    return 0;
+}
+
+static uint64_t sbmat_find_dock_tint(uint64_t dock)
+{
+    uint64_t t = sbmat_find_tint_in(dock, kSBMatDockTintTag);
+    if (t) return t;
+    uint64_t glass = r_ivar_value(dock, "_glassView");
+    return r_is_objc_ptr(glass) ? sbmat_find_tint_in(glass, kSBMatDockTintTag) : 0;
+}
+
+static uint64_t sbmat_find_dock_host(uint64_t dock)
+{
+    return sbmat_find_tint_in(dock, kSBMatDockHostTag);
+}
+
+static uint64_t sbmat_remote_color(NSArray<NSNumber *> *rgba, double outComps[4])
+{
+    double r = sbmat_unit(rgba, 0, 1.0);
+    double g = sbmat_unit(rgba, 1, 1.0);
+    double b = sbmat_unit(rgba, 2, 1.0);
+    double a = sbmat_unit(rgba, 3, 0.5);
+    if (outComps) { outComps[0] = r; outComps[1] = g; outComps[2] = b; outComps[3] = a; }
+    double comps[4] = { r, g, b, a };
+    uint64_t color = r_msg2_main_raw(r_class("UIColor"), "colorWithRed:green:blue:alpha:",
+                                     &comps[0], sizeof(double), &comps[1], sizeof(double),
+                                     &comps[2], sizeof(double), &comps[3], sizeof(double));
+    return r_is_objc_ptr(color) ? color : 0;
+}
+
+static int sbmat_dock_extra_layers(uint64_t dock, uint64_t *out, int cap)
+{
+    if (!out || cap <= 0) return 0;
+    uint64_t glass = r_ivar_value(dock, "_glassView");
+    if (!r_is_objc_ptr(glass)) return 0;
+    uint64_t gl = r_msg2_main(glass, "layer", 0, 0, 0, 0);
+    if (!r_is_objc_ptr(gl)) return 0;
+    uint64_t tops = r_msg2_main_retained(gl, "sublayers");
+    if (!r_is_objc_ptr(tops)) return 0;
+    uint64_t topArr[8] = {0};
+    int nt = r_array_items_of_class(tops, 0, topArr, 8);
+    r_release(tops);
+    uint64_t list = r_msg2_main(dock, "dockListView", 0, 0, 0, 0);
+    uint64_t listLayer = r_is_objc_ptr(list) ? r_msg2_main(list, "layer", 0, 0, 0, 0) : 0;
+    int count = 0;
+    for (int i = 0; i < nt; i++) {
+        uint64_t kids = r_msg2_main_retained(topArr[i], "sublayers");
+        if (!r_is_objc_ptr(kids)) continue;
+        uint64_t kidArr[16] = {0};
+        int nk = r_array_items_of_class(kids, 0, kidArr, 16);
+        r_release(kids);
+        for (int j = 0; j < nk && count < cap; j++) {
+            if (kidArr[j] == listLayer) continue;
+            out[count++] = kidArr[j];
+        }
+    }
+    return count;
+}
+
+static void sbmat_set_dock_extras_hidden(uint64_t dock, bool hidden)
+{
+    uint64_t extra[16] = {0};
+    int n = sbmat_dock_extra_layers(dock, extra, 16);
+    for (int i = 0; i < n; i++)
+        r_msg2_main(extra[i], "setHidden:", hidden ? 1 : 0, 0, 0, 0);
+}
+
+static bool sbmat_get_frame(uint64_t view, CGRect *out)
+{
+    return r_msg2_main_struct_ret(view, "frame", out, sizeof(*out), NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+}
+
+static void sbmat_set_frame(uint64_t view, const CGRect *f)
+{
+    // setFrame: through the cached remote invocation left the frame at zero;
+    // bounds + center take the direct struct path and stick.
+    CGRect bounds = (CGRect){ CGPointZero, f->size };
+    CGPoint center = (CGPoint){ f->origin.x + f->size.width / 2.0,
+                                f->origin.y + f->size.height / 2.0 };
+    r_msg2_main_raw(view, "setBounds:", &bounds, sizeof(bounds), NULL, 0, NULL, 0, NULL, 0);
+    r_msg2_main_raw(view, "setCenter:", &center, sizeof(center), NULL, 0, NULL, 0, NULL, 0);
+}
+
+// The icon list's frame inside the glass is horizontally centered and 17 pt
+// wider than the glass (the list's own content insets provide the margins).
+// SpringBoard exposes that frame as -dockListViewFrame, which stays the same
+// in points when the list moves between the glass and the dock. Convert it to
+// the new superview instead of reusing the stale frame.
+static bool sbmat_dock_list_glass_frame(uint64_t dock, CGRect *out)
+{
+    if (!r_responds_main(dock, "dockListViewFrame")) return false;
+    return r_msg2_main_struct_ret(dock, "dockListViewFrame", out, sizeof(*out),
+                                  NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+}
+
+// SBDockView re-asserts the glass-relative dockListViewFrame (-17, 0) after
+// the list is lifted into the dock. Hosting the list in a view that sits at
+// the glass origin makes that same frame land at screen x=0, centering the row.
+static uint64_t sbmat_dock_list_host(uint64_t dock, uint64_t glass, const CGRect *glassFrame)
+{
+    uint64_t host = sbmat_find_dock_host(dock);
+    if (!r_is_objc_ptr(host)) {
+        uint64_t viewCls = r_class("UIView");
+        uint64_t view = r_msg2_main(viewCls, "alloc", 0, 0, 0, 0);
+        view = r_is_objc_ptr(view) ? r_msg2_main(view, "init", 0, 0, 0, 0) : 0;
+        if (!r_is_objc_ptr(view)) return 0;
+        r_msg2_main(view, "setTag:", kSBMatDockHostTag, 0, 0, 0);
+        r_msg2_main(view, "setClipsToBounds:", 0, 0, 0, 0);
+        uint64_t above = sbmat_find_dock_tint(dock);
+        if (!r_is_objc_ptr(above)) above = glass;
+        if (r_is_objc_ptr(above))
+            r_msg2_main(dock, "insertSubview:aboveSubview:", view, above, 0, 0);
+        else
+            r_msg2_main(dock, "addSubview:", view, 0, 0, 0);
+        r_msg2(view, "release", 0, 0, 0, 0);
+        host = sbmat_find_dock_host(dock);
+    }
+    if (r_is_objc_ptr(host) && glassFrame)
+        sbmat_set_frame(host, glassFrame);
+    return host;
+}
+
+static void sbmat_dock_list_leave_glass(uint64_t dock, uint64_t glass)
+{
+    uint64_t list = r_msg2_main(dock, "dockListView", 0, 0, 0, 0);
+    if (!r_is_objc_ptr(list)) return;
+    uint64_t superview = r_msg2_main(list, "superview", 0, 0, 0, 0);
+    CGRect lf = CGRectZero, gf = CGRectZero, df = CGRectZero, expected = CGRectZero;
+    if (!sbmat_get_frame(list, &lf) || !sbmat_get_frame(glass, &gf) || !sbmat_get_frame(dock, &df)) return;
+    bool haveExpected = sbmat_dock_list_glass_frame(dock, &expected);
+    uint64_t host = sbmat_dock_list_host(dock, glass, &gf);
+    if (!r_is_objc_ptr(host)) return;
+    CGRect target = lf;
+    if (haveExpected) {
+        target = expected;
+    } else if (superview == dock) {
+        target.origin.x = (gf.size.width - lf.size.width) / 2.0;
+        target.origin.y = 0.0;
+    }
+    if (superview != host) {
+        r_msg2_main(list, "retain", 0, 0, 0, 0);
+        r_msg2_main(list, "removeFromSuperview", 0, 0, 0, 0);
+        r_msg2_main(host, "addSubview:", list, 0, 0, 0);
+        r_msg2_main(list, "release", 0, 0, 0, 0);
+    }
+    sbmat_set_frame(list, &target);
+    r_msg2_main(dock, "bringSubviewToFront:", host, 0, 0, 0);
+}
+
+static void sbmat_dock_list_enter_glass(uint64_t dock, uint64_t glass)
+{
+    uint64_t list = r_msg2_main(dock, "dockListView", 0, 0, 0, 0);
+    if (!r_is_objc_ptr(list)) return;
+    uint64_t superview = r_msg2_main(list, "superview", 0, 0, 0, 0);
+    uint64_t host = sbmat_find_dock_host(dock);
+    CGRect lf = CGRectZero, gf = CGRectZero, df = CGRectZero, expected = CGRectZero;
+    if (!sbmat_get_frame(list, &lf) || !sbmat_get_frame(glass, &gf) || !sbmat_get_frame(dock, &df)) return;
+    bool haveExpected = sbmat_dock_list_glass_frame(dock, &expected);
+    if (superview == glass) {
+        if (haveExpected) sbmat_set_frame(list, &expected);
+        if (r_is_objc_ptr(host)) r_msg2_main(host, "removeFromSuperview", 0, 0, 0, 0);
+        return;
+    }
+    CGRect target = haveExpected ? expected : lf;
+    if (!haveExpected && superview == dock) {
+        target.origin.x = lf.origin.x - gf.origin.x;
+        target.origin.y = lf.origin.y - gf.origin.y;
+    }
+    r_msg2_main(list, "retain", 0, 0, 0, 0);
+    r_msg2_main(list, "removeFromSuperview", 0, 0, 0, 0);
+    r_msg2_main(glass, "addSubview:", list, 0, 0, 0);
+    sbmat_set_frame(list, &target);
+    r_msg2_main(list, "release", 0, 0, 0, 0);
+    if (r_is_objc_ptr(host)) r_msg2_main(host, "removeFromSuperview", 0, 0, 0, 0);
+}
+
+// The glass is not a pill: its layer corner radius is smaller than half the
+// height, so matching it is required to cover the rim all the way around.
+static void sbmat_dock_glass_shape(uint64_t glass, double *radius, bool *continuous)
+{
+    *radius = 0.0;
+    *continuous = true;
+    uint64_t layer = r_is_objc_ptr(glass) ? r_msg2_main(glass, "layer", 0, 0, 0, 0) : 0;
+    if (!r_is_objc_ptr(layer)) return;
+    double r = 0.0;
+    if (r_msg2_main_struct_ret(layer, "cornerRadius", &r, sizeof(r),
+                               NULL, 0, NULL, 0, NULL, 0, NULL, 0) && r > 0.0)
+        *radius = r;
+    if (r_responds_main(layer, "cornerCurve")) {
+        uint64_t curve = r_msg2_main(layer, "cornerCurve", 0, 0, 0, 0);
+        uint64_t cont = r_cfstr("continuous");
+        if (r_is_objc_ptr(curve) && cont) {
+            uint64_t eq = r_msg2_main(curve, "isEqualToString:", cont, 0, 0, 0);
+            if (r_last_main_ok()) *continuous = (eq != 0);
+        }
+        if (cont) sbmat_cfrelease(cont);
+    }
+}
+
+// iOS 27's dock is UIKit glass (SBDockView._glassView), not an MTMaterialView,
+// so CoreMaterial recipe edits never reach it. Visible restores Apple's glass.
+// Disabled and Color host SBDockIconListView in the dock at the glass origin
+// so the capsule can be hidden (Disabled) or covered by a dock-level tint
+// (Color) while the apps stay above it.
+static bool sbmat_apply_dock_glass(uint64_t dock, SBMatMode mode,
+                                   NSArray<NSNumber *> *rgba, double blur)
+{
+    if (!r_is_objc_ptr(dock) || !r_responds_main(dock, "_applyGlass")) return false;
+    uint64_t glass = r_ivar_value(dock, "_glassView");
+    if (!r_is_objc_ptr(glass) && r_responds_main(dock, "backgroundView"))
+        glass = r_msg2_main(dock, "backgroundView", 0, 0, 0, 0);
+    if (!r_is_objc_ptr(glass)) return false;
+    uint64_t tint = sbmat_find_dock_tint(dock);
+
+    if (mode == SBMatModeVisible) {
+        r_msg2_main(dock, "_applyGlass", 0, 0, 0, 0);
+        glass = r_ivar_value(dock, "_glassView");
+        if (!r_is_objc_ptr(glass) && r_responds_main(dock, "backgroundView"))
+            glass = r_msg2_main(dock, "backgroundView", 0, 0, 0, 0);
+        if (r_is_objc_ptr(glass)) {
+            r_msg2_main(glass, "setHidden:", 0, 0, 0, 0);
+            sbmat_dock_list_enter_glass(dock, glass);
+        }
+        sbmat_set_dock_extras_hidden(dock, false);
+        tint = sbmat_find_dock_tint(dock);
+        if (r_is_objc_ptr(tint)) {
+            r_msg2_main(tint, "setHidden:", 1, 0, 0, 0);
+            r_msg2_main(tint, "removeFromSuperview", 0, 0, 0, 0);
+        }
+        printf("[SBMAT] dock (iOS 27 glass): Apple's look restored\n");
+        return true;
+    }
+
+    if (mode == SBMatModeDisabled) {
+        if (r_is_objc_ptr(tint)) r_msg2_main(tint, "setHidden:", 1, 0, 0, 0);
+        sbmat_dock_list_leave_glass(dock, glass);
+        r_msg2_main(glass, "setHidden:", 1, 0, 0, 0);
+        printf("[SBMAT] dock (iOS 27 glass): capsule hidden, icons moved to dock\n");
+        return true;
+    }
+
+    double comps[4] = {0};
+    uint64_t color = sbmat_remote_color(rgba, comps);
+    if (!color) {
+        printf("[SBMAT] dock (iOS 27 glass): tint color creation failed\n");
+        return false;
+    }
+    uint64_t held = r_msg2_main(color, "retain", 0, 0, 0, 0);
+    r_msg2_main(dock, "_applyGlass", 0, 0, 0, 0);
+    glass = r_ivar_value(dock, "_glassView");
+    if (!r_is_objc_ptr(glass) && r_responds_main(dock, "backgroundView"))
+        glass = r_msg2_main(dock, "backgroundView", 0, 0, 0, 0);
+    if (r_is_objc_ptr(glass)) {
+        r_msg2_main(glass, "setHidden:", 0, 0, 0, 0);
+        sbmat_dock_list_enter_glass(dock, glass);
+    }
+    sbmat_set_dock_extras_hidden(dock, false);
+    // Lift the icon list to the dock so a dock-level tint can sit above the
+    // whole glass capsule (including its rim) but below the apps.
+    sbmat_dock_list_leave_glass(dock, glass);
+
+    if (!r_is_objc_ptr(tint)) {
+        uint64_t viewCls = r_class("UIView");
+        uint64_t view = r_msg2_main(viewCls, "alloc", 0, 0, 0, 0);
+        view = r_is_objc_ptr(view) ? r_msg2_main(view, "init", 0, 0, 0, 0) : 0;
+        if (!r_is_objc_ptr(view)) {
+            if (held) r_msg2(color, "release", 0, 0, 0, 0);
+            printf("[SBMAT] dock (iOS 27 glass): tint view creation failed\n");
+            return false;
+        }
+        r_msg2_main(view, "setTag:", kSBMatDockTintTag, 0, 0, 0);
+        r_msg2_main(view, "setUserInteractionEnabled:", 0, 0, 0, 0);
+        r_msg2_main(dock, "insertSubview:aboveSubview:", view, glass, 0, 0);
+        r_msg2(view, "release", 0, 0, 0, 0);
+        tint = sbmat_find_dock_tint(dock);
+    } else {
+        uint64_t tintSuper = r_msg2_main(tint, "superview", 0, 0, 0, 0);
+        if (tintSuper != dock) {
+            r_msg2_main(tint, "retain", 0, 0, 0, 0);
+            r_msg2_main(tint, "removeFromSuperview", 0, 0, 0, 0);
+            r_msg2_main(dock, "insertSubview:aboveSubview:", tint, glass, 0, 0);
+            r_msg2_main(tint, "release", 0, 0, 0, 0);
+        }
+    }
+    if (!r_is_objc_ptr(tint)) {
+        if (held) r_msg2(color, "release", 0, 0, 0, 0);
+        printf("[SBMAT] dock (iOS 27 glass): tint view not in dock\n");
+        return false;
+    }
+    uint64_t host = sbmat_find_dock_host(dock);
+    if (r_is_objc_ptr(host)) r_msg2_main(dock, "bringSubviewToFront:", host, 0, 0, 0);
+    CGRect bounds = CGRectZero;
+    bool boundsOK = r_msg2_main_struct_ret(glass, "bounds", &bounds, sizeof(bounds),
+                                           NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    CGRect gframe = CGRectZero;
+    bool frameOK = sbmat_get_frame(glass, &gframe);
+    if (boundsOK && frameOK) {
+        // The glass shape is a rounded capsule whose layer corner radius is
+        // smaller than half its height. Match that radius/curve and grow it by
+        // a small pad so the tint covers the rim without bulging past it.
+        double glassRadius = 0.0;
+        bool glassContinuous = true;
+        sbmat_dock_glass_shape(glass, &glassRadius, &glassContinuous);
+        if (!(glassRadius > 0.0)) glassRadius = 37.0; // iOS 27 dock capsule observed radius
+        const double kRimPad = 1.0;
+        CGRect tintBounds = CGRectInset(bounds, -kRimPad, -kRimPad);
+        r_msg2_main_raw(tint, "setBounds:", &tintBounds, sizeof(tintBounds), NULL, 0, NULL, 0, NULL, 0);
+        r_msg2_main_raw(tint, "setCenter:", &(CGPoint){ gframe.origin.x + bounds.size.width / 2.0,
+                                                        gframe.origin.y + bounds.size.height / 2.0 },
+                        sizeof(CGPoint), NULL, 0, NULL, 0, NULL, 0);
+        double radius = glassRadius + kRimPad;
+        uint64_t tintLayer = r_msg2_main(tint, "layer", 0, 0, 0, 0);
+        if (r_is_objc_ptr(tintLayer)) {
+            r_msg2_main_raw(tintLayer, "setCornerRadius:", &radius, sizeof(radius), NULL, 0, NULL, 0, NULL, 0);
+            if (r_responds_main(tintLayer, "setCornerCurve:")) {
+                uint64_t curve = r_cfstr(glassContinuous ? "continuous" : "circular");
+                if (curve) {
+                    r_msg2_main(tintLayer, "setCornerCurve:", curve, 0, 0, 0);
+                    sbmat_cfrelease(curve);
+                }
+            }
+            r_msg2_main(tintLayer, "setMasksToBounds:", 1, 0, 0, 0);
+        }
+    }
+    r_msg2_main(tint, "setBackgroundColor:", color, 0, 0, 0);
+    r_msg2_main(tint, "setHidden:", 0, 0, 0, 0);
+    if (held) r_msg2(color, "release", 0, 0, 0, 0);
+    if (r_is_objc_ptr(host)) r_msg2_main(dock, "bringSubviewToFront:", host, 0, 0, 0);
+    printf("[SBMAT] dock (iOS 27 glass): tint overlay tint=(%.2f,%.2f,%.2f,%.2f) blur=%.0f boundsOK=%d %.0fx%.0f glassFrameOK=%d\n",
+           comps[0], comps[1], comps[2], comps[3], blur, boundsOK,
+           bounds.size.width, bounds.size.height, frameOK);
+    return true;
+}
+
 // Recipes of items set to Disabled, during an apply.
 static NSSet<NSString *> *g_sbmat_disabled;
 
@@ -421,15 +778,23 @@ static void sbmat_reload_control_center(NSSet<NSString *> *names)
 // blurred snapshot it reuses.
 static void sbmat_reload_home_backdrop(NSSet<NSString *> *names)
 {
-    uint64_t ui = r_msg2_main(r_class("SBUIController"), "sharedInstance", 0, 0, 0, 0);
-    uint64_t backdrop = r_is_objc_ptr(ui) ? r_ivar_value(ui, "_homeScreenBackdropView") : 0;
-    uint64_t material = r_is_objc_ptr(backdrop) ? r_ivar_value(backdrop, "_materialView") : 0;
-    NSString *recipe = r_is_objc_ptr(material) ? sbmat_recipe_name(r_msg2_main(material, "layer", 0, 0, 0, 0)) : nil;
-    bool reloaded = recipe && [names containsObject:recipe] && sbmat_reload_view(material, true);
-    if (r_is_objc_ptr(backdrop) && r_responds_main(backdrop, "_invalidateBackdropSnapshot"))
-        r_msg2_main(backdrop, "_invalidateBackdropSnapshot", 0, 0, 0, 0);
-    printf("[SBMAT] home screen backdrop: %s, material %s (%s)\n", r_is_objc_ptr(backdrop) ? "found" : "not found",
-           reloaded ? "reloaded" : "not reloaded", (recipe ?: @"none yet").UTF8String);
+    // iOS 27 has no SBUIController.sharedInstance._homeScreenBackdropView;
+    // find the long-lived SBHomeScreenBackdropView by walking the windows.
+    uint64_t backdrops[8] = {0};
+    int n = sb_collect_views_in_windows_main(r_class("SBHomeScreenBackdropView"), backdrops, 8);
+    int reloadedCount = 0;
+    NSString *lastRecipe = nil;
+    for (int i = 0; i < n; i++) {
+        uint64_t backdrop = backdrops[i];
+        uint64_t material = r_ivar_value(backdrop, "_materialView");
+        NSString *recipe = r_is_objc_ptr(material) ? sbmat_recipe_name(r_msg2_main(material, "layer", 0, 0, 0, 0)) : nil;
+        lastRecipe = recipe;
+        if (recipe && [names containsObject:recipe] && sbmat_reload_view(material, true)) reloadedCount++;
+        if (r_responds_main(backdrop, "_invalidateBackdropSnapshot"))
+            r_msg2_main(backdrop, "_invalidateBackdropSnapshot", 0, 0, 0, 0);
+    }
+    printf("[SBMAT] home screen backdrop: %d found, %d reloaded (%s)\n", n, reloadedCount,
+           (lastRecipe ?: @"none yet").UTF8String);
 }
 
 #pragma mark - Items and apply
@@ -581,13 +946,29 @@ bool sbmat_apply_in_session(NSDictionary<NSString *, NSDictionary *> *config, NS
     //    and the Home Screen backdrop behind the app switcher. Folders and
     //    banners are made when needed and get the new recipes from the cache.
     g_sbmat_disabled = [disabled copy];
+    uint64_t dock = sbmat_dock_view();
     uint64_t dockView = sbmat_dock_material_view();
-    bool dockOK = dockView && sbmat_reload_view(dockView, true);
+    bool dockOK = false;
+    const char *dockWhat = "not found";
+    if (dockView) {
+        dockOK = sbmat_reload_view(dockView, true);
+        dockWhat = dockOK ? "reloaded" : "not reloaded";
+    } else if (r_is_objc_ptr(dock)) {
+        NSDictionary *dc = [config[@"dock"] isKindOfClass:NSDictionary.class] ? config[@"dock"] : nil;
+        SBMatMode dm = (SBMatMode)[dc[@"mode"] integerValue];
+        NSArray *drgba = [dc[@"color"] isKindOfClass:NSArray.class] ? dc[@"color"] : nil;
+        double dblur = dc[@"blur"] ? [dc[@"blur"] doubleValue] : 30;
+        if (sbmat_apply_dock_glass(dock, dm, drgba, dblur)) {
+            dockOK = true;
+            dockWhat = dm == SBMatModeVisible ? "glass restored" : dm == SBMatModeDisabled ? "glass removed" : "glass tinted";
+        } else {
+            dockWhat = "unsupported view";
+        }
+    }
     NSSet<NSString *> *managed = [NSSet setWithArray:allNames];
     sbmat_reload_folder_icons(managed);
     sbmat_reload_control_center(managed);
     sbmat_reload_home_backdrop(managed);
-    printf("[SBMAT] applied: %lu recipe(s) changed, dock %s\n", (unsigned long)files.count,
-           dockOK ? "reloaded" : dockView ? "not reloaded" : "not found");
+    printf("[SBMAT] applied: %lu recipe(s) changed, dock %s\n", (unsigned long)files.count, dockWhat);
     return true;
 }

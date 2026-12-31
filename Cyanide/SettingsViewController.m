@@ -857,6 +857,9 @@ static void settings_mark_tweak_applied(NSString *key, BOOL applied);
 static uint64_t settings_now_us(void);
 static void settings_stop_gravity_motion(void);
 static BOOL settings_sbtools_has_changes(NSUserDefaults *d);
+static BOOL settings_sbtools_restore_pending(NSUserDefaults *d);
+static BOOL settings_sbtools_needs_run(NSUserDefaults *d);
+static NSString * const kSettingsSBToolsRestorePending = @"CyanideSBToolsRestorePending";
 static void settings_notify_package_queue_changed_async(void);
 
 static BOOL settings_gravity_motion_can_remote_call(uint64_t generation,
@@ -1878,9 +1881,9 @@ BOOL settings_tweak_needs_apply(NSString *key)
 {
     if (!key) return NO;
     // With nothing changed from Apple's look a run skips SpringBoard Tools, so
-    // it would otherwise stay "pending" forever.
+    // it would otherwise stay "pending" forever. A pending restore still runs.
     if ([key isEqualToString:kSettingsSBToolsWithTweaks] &&
-        !settings_sbtools_has_changes(NSUserDefaults.standardUserDefaults)) return NO;
+        !settings_sbtools_needs_run(NSUserDefaults.standardUserDefaults)) return NO;
     if (!settings_tweak_is_applied(key)) return YES;
     NSMutableSet *requested = settings_reapply_requested_set();
     @synchronized (requested) { return [requested containsObject:key]; }
@@ -1901,9 +1904,30 @@ static BOOL settings_sbtools_has_changes(NSUserDefaults *d)
     return NO;
 }
 
+// The SpringBoard process keeps a non-Apple look after Cyanide closes, so a
+// config switched back to all Visible still needs one run to put Apple's
+// glass and materials back. Remember that until the restore applies.
+static BOOL settings_sbtools_restore_pending(NSUserDefaults *d)
+{
+    return [d boolForKey:kSettingsSBToolsRestorePending];
+}
+
+static BOOL settings_sbtools_needs_run(NSUserDefaults *d)
+{
+    return settings_sbtools_has_changes(d) || settings_sbtools_restore_pending(d);
+}
+
 void settings_sbtools_note(BOOL applied)
 {
-    if (![NSUserDefaults.standardUserDefaults boolForKey:kSettingsSBToolsWithTweaks]) return;
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    if (![d boolForKey:kSettingsSBToolsWithTweaks]) return;
+    if (applied) {
+        [d setBool:settings_sbtools_has_changes(d) forKey:kSettingsSBToolsRestorePending];
+    } else if (settings_tweak_is_applied(kSettingsSBToolsWithTweaks) &&
+               !settings_sbtools_has_changes(d)) {
+        [d setBool:YES forKey:kSettingsSBToolsRestorePending];
+    }
+    [d synchronize];
     settings_mark_tweak_applied(kSettingsSBToolsWithTweaks, applied);
     settings_notify_package_queue_changed_async();
 }
@@ -10680,17 +10704,6 @@ void settings_register_defaults(void)
         kSettingsNanoMinQuickSwitch:   @(kNanoDefaultMinQuickSwitch),
     }];
 
-    // One-time on iOS 27: SpringBoard Tools isn't adapted to it yet, so turn
-    // off a persisted "on". Turning it back on afterwards is respected.
-    static NSString * const kSettingsSBToolsOffIOS27Migration =
-        @"cyanide.sbtools.offIOS27.v1";
-    if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 &&
-        ![defaults boolForKey:kSettingsSBToolsOffIOS27Migration]) {
-        [defaults setBool:NO forKey:kSettingsSBToolsWithTweaks];
-        [defaults setBool:YES forKey:kSettingsSBToolsOffIOS27Migration];
-        [defaults synchronize];
-        printf("[SETTINGS] SpringBoard Tools turned off (not adapted to iOS 27 yet)\n");
-    }
     // One-time: the single "Dock extra horizontal" padding became separate
     // left/right sliders. Seed both new keys from any persisted old value so an
     // existing symmetric setting carries over. One-shot flag, so later per-side
@@ -10927,9 +10940,9 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
                 settings_note_themer_stage_conflict(YES);
             }
             // SpringBoard Tools' saved look, with the tweaks (when that's on and
-            // something isn't Apple's).
+            // something isn't Apple's or a previous look still needs restoring).
             BOOL runSBTools = settings_enabled_tweak_should_run(d, kSettingsSBToolsWithTweaks, springBoardPendingOnly) &&
-                              settings_sbtools_has_changes(d);
+                              settings_sbtools_needs_run(d);
             BOOL cleanupDisabledSpringBoardTweaks = settings_disabled_applied_springboard_cleanup_needed(d);
             NSSet<NSString *> *scopedKeys = pendingOnly ? settings_run_only_keys() : nil;
             BOOL undoDarkTweaks = settings_dark_tweaks_undo_needed(d, scopedKeys);
